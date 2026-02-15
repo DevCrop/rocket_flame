@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Fire & Smoke Particle Demo</title>
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #50a038;
+      }
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+      }
+    </script>
+    <script type="module">
+      import * as THREE from "three";
+      import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+      import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+      import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+
+      // app.js 원본 셰이더 (Er, Or)
+      const VERTEX_SHADER = `uniform float pointMultiplier;
+attribute float size;
+attribute float angle;
+attribute vec4 colour;
+attribute float blend;
+attribute vec3 particlePosition;
+varying vec4 vColour;
+varying vec2 vAngle;
+varying float vBlend;
+varying vec4 vViewPosition;
+varying vec2 vUv;
+void main() {
+  vAngle = vec2(cos(angle), sin(angle));
+  vBlend = blend;
+  vColour = colour;
+  vUv = (uv.xy + 1.0) * 0.5;
+  vec4 mvPosition = modelViewMatrix * vec4( particlePosition, 1.0 );
+  mvPosition.xyz += position * size;
+  mvPosition.xy = mvPosition.xy - size * 0.5;
+  gl_Position = projectionMatrix * mvPosition;
+  vViewPosition = mvPosition;
+}`;
+
+      const FRAGMENT_SHADER = `#include <packing>
+uniform sampler2D diffuseTexture;
+uniform float uCameraNear;
+uniform float uCameraFar;
+uniform vec2 uResolution;
+uniform sampler2D uDepthTexture;
+uniform float uDepthFade;
+uniform float uEnableFade;
+uniform vec2 uSpriteGrid;
+varying vec4 vColour;
+varying vec2 vAngle;
+varying float vBlend;
+varying vec4 vViewPosition;
+varying vec2 vUv;
+float readDepth(sampler2D depthSampler, vec2 coord) {
+  float fragCoordZ = texture2D(depthSampler, coord).x;
+  float viewZ = perspectiveDepthToViewZ(fragCoordZ, uCameraNear, uCameraFar);
+  return viewZToOrthographicDepth(viewZ, uCameraNear, uCameraFar);
+}
+void main() {
+  vec2 screenCoord = vec2(gl_FragCoord.x / uResolution.x, gl_FragCoord.y / uResolution.y);
+  float sceneDepth = readDepth(uDepthTexture, screenCoord);
+  float viewZ = vViewPosition.z;
+  float currentDepth = viewZToOrthographicDepth(viewZ, uCameraNear, uCameraFar);
+  float depthFade = mix(1.0, clamp(abs(currentDepth - sceneDepth) / max(uDepthFade, 0.0001), 0.0, 1.0), uEnableFade);
+  vec2 coords = (vUv - 0.5) * mat2(vAngle.x, vAngle.y, -vAngle.y, vAngle.x) + 0.5;
+  gl_FragColor = texture2D(diffuseTexture, coords) * (vColour * depthFade);
+  gl_FragColor.xyz *= gl_FragColor.w;
+  gl_FragColor.w *= vBlend;
+}`;
+
+      class Spline {
+        constructor(lerp) {
+          this.points = [];
+          this._lerp = lerp || ((t, a, b) => a + t * (b - a));
+        }
+        AddPoint(x, y) {
+          this.points.push([x, y]);
+        }
+        Get(t) {
+          let i = 0;
+          for (; i < this.points.length && this.points[i][0] < t; i++);
+          const j = Math.min(this.points.length - 1, i === 0 ? 0 : i - 1);
+          const k = Math.min(this.points.length - 1, j + 1);
+          if (j === k) return this.points[j][1];
+          const [x0, y0] = this.points[j],
+            [x1, y1] = this.points[k];
+          return this._lerp((t - x0) / (x1 - x0), y0, y1);
+        }
+      }
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x50a038);
+      const camera = new THREE.PerspectiveCamera(
+        75,
+        window.innerWidth / window.innerHeight,
+        1.5,
+        10000,
+      );
+      camera.position.set(0, 5, 15);
+      camera.lookAt(0, 0, 0);
+
+      const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+      });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      const pixelRatio = Math.min(window.devicePixelRatio, 2);
+      renderer.setPixelRatio(pixelRatio);
+      renderer.setClearColor(0x50a038, 1);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      document.body.appendChild(renderer.domElement);
+
+      const texLoader = new THREE.TextureLoader();
+      const createFallbackTex = () => {
+        const c = document.createElement("canvas");
+        c.width = c.height = 64;
+        const g = c
+          .getContext("2d")
+          .createRadialGradient(32, 32, 0, 32, 32, 32);
+        g.addColorStop(0, "rgba(255,255,255,0.9)");
+        g.addColorStop(0.5, "rgba(255,255,255,0.4)");
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        c.getContext("2d").fillStyle = g;
+        c.getContext("2d").fillRect(0, 0, 64, 64);
+        const t = new THREE.CanvasTexture(c);
+        t.needsUpdate = true;
+        return t;
+      };
+
+      const maxFire = 400,
+        maxSmoke = 300,
+        SIZE_SCALE = 0.5;
+      const particles = {
+        fire: { particles: [], geometry: null, points: null, material: null },
+        smoke: { particles: [], geometry: null, points: null, material: null },
+      };
+
+      function sharedParticuleGenerator(e, t, i, s, o, n, a, r) {
+        return {
+          position: new THREE.Vector3(e[0], e[1], e[2]),
+          worldPosition: new Float32Array([
+            -r,
+            -r,
+            0,
+            r,
+            -r,
+            0,
+            r,
+            r,
+            0,
+            r,
+            r,
+            0,
+            -r,
+            r,
+            0,
+            -r,
+            -r,
+            0,
+          ]),
+          size: t,
+          colour: new THREE.Color(),
+          alpha: 1,
+          life: i,
+          maxLife: i,
+          rotation: s,
+          velocity: new THREE.Vector3(o[0], o[1], o[2]),
+          blend: n,
+          splineName: a,
+          uvs: new Float32Array(),
+        };
+      }
+
+      const splines = {
+        fire: {
+          alphaSpline: new Spline(),
+          colourSpline: new Spline((t, a, b) => a.clone().lerp(b, t)),
+          sizeSpline: new Spline(),
+          alphaSplineS: new Spline(),
+          colourSplineS: new Spline((t, a, b) => a.clone().lerp(b, t)),
+          sizeSplineS: new Spline(),
+          alphaSplineX: new Spline(),
+          colourSplineX: new Spline((t, a, b) => a.clone().lerp(b, t)),
+          sizeSplineX: new Spline(),
+        },
+        smoke: {
+          alphaSplineS: new Spline(),
+          colourSplineS: new Spline((t, a, b) => a.clone().lerp(b, t)),
+          sizeSplineS: new Spline(),
+        },
+      };
+      [
+        [0, 0],
+        [0.1, 1],
+        [0.6, 1],
+        [1, 0],
+      ].forEach(([x, y]) => splines.fire.alphaSpline.AddPoint(x, y));
+      splines.fire.colourSpline.AddPoint(0, new THREE.Color(0xff0200));
+      splines.fire.colourSpline.AddPoint(1, new THREE.Color(0xff7000));
+      [
+        [0, 0.5],
+        [0.1, 1],
+        [0.5, 2],
+        [1, 1],
+      ].forEach(([x, y]) => splines.fire.sizeSpline.AddPoint(x, y));
+      [
+        [0, 0],
+        [0.1, 1],
+        [0.5, 1],
+        [1, 0],
+      ].forEach(([x, y]) => splines.fire.alphaSplineS.AddPoint(x, y));
+      splines.fire.colourSplineS.AddPoint(0, new THREE.Color(0x202020));
+      splines.fire.colourSplineS.AddPoint(1, new THREE.Color(0));
+      [
+        [0, 1],
+        [0.5, 2],
+        [1, 1],
+      ].forEach(([x, y]) => splines.fire.sizeSplineS.AddPoint(x, y));
+      [
+        [0, 0],
+        [0.1, 1],
+        [0.9, 1],
+        [1, 0],
+      ].forEach(([x, y]) => splines.fire.alphaSplineX.AddPoint(x, y));
+      splines.fire.colourSplineX.AddPoint(0, new THREE.Color(0xff0200));
+      splines.fire.colourSplineX.AddPoint(1, new THREE.Color(0xff7000));
+      [
+        [0, 0.1],
+        [1, 0.1],
+      ].forEach(([x, y]) => splines.fire.sizeSplineX.AddPoint(x, y));
+      [
+        [0, 1],
+        [0.1, 1],
+        [0.5, 1],
+        [1, 0],
+      ].forEach(([x, y]) => splines.smoke.alphaSplineS.AddPoint(x, y));
+      splines.smoke.colourSplineS.AddPoint(0, new THREE.Color(0));
+      splines.smoke.colourSplineS.AddPoint(1, new THREE.Color(0xfaccd7));
+      [
+        [0, 5],
+        [0.5, 8],
+        [1, 9],
+      ].forEach(([x, y]) => splines.smoke.sizeSplineS.AddPoint(x, y));
+
+      const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+      scene.add(ambientLight);
+      const nozzle = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.8, 1.2, 1.5, 8),
+        new THREE.MeshBasicMaterial({ color: 0x2a2a2a }),
+      );
+      nozzle.position.set(0, 0, 0);
+      nozzle.name = "nozzle";
+      nozzle.renderOrder = -1;
+      scene.add(nozzle);
+      const groundPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(200, 200),
+        new THREE.MeshBasicMaterial({ color: 0x205030, depthWrite: true }),
+      );
+      groundPlane.rotation.x = -Math.PI / 2;
+      groundPlane.position.y = -20;
+      scene.add(groundPlane);
+
+      const softParticles = {
+        renderTarget: null,
+        ratio: pixelRatio,
+        uDepthFade: 0.005,
+      };
+      const effectComposer = { composer: null, renderTarget: null };
+      const pm =
+        (window.innerHeight / (2 * Math.tan((30 * Math.PI) / 180))) *
+        pixelRatio;
+
+      function setSoftParticlesRenderTarget() {
+        softParticles.renderTarget = new THREE.WebGLRenderTarget(1, 1, {
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+          format: THREE.RGBAFormat,
+          generateMipmaps: false,
+          stencilBuffer: false,
+          depthBuffer: true,
+        });
+        softParticles.renderTarget.depthTexture = new THREE.DepthTexture(1, 1);
+        softParticles.renderTarget.depthTexture.format = THREE.DepthFormat;
+        softParticles.renderTarget.depthTexture.type = THREE.UnsignedShortType;
+        softParticles.renderTarget.setSize(
+          Math.floor(window.innerWidth * softParticles.ratio),
+          Math.floor(window.innerHeight * softParticles.ratio),
+        );
+      }
+
+      function togglePoints(visible) {
+        particles.fire.points &&
+          (particles.fire.points.material.visible = visible);
+        particles.smoke.points &&
+          (particles.smoke.points.material.visible = visible);
+      }
+
+      function updatePointsUniforms(type) {
+        const pt = particles[type];
+        if (!pt.points) return;
+        pt.points.material.uniforms.uDepthTexture.value =
+          softParticles.renderTarget.depthTexture;
+        pt.points.material.uniforms.uCameraNear.value = camera.near;
+        pt.points.material.uniforms.uCameraFar.value = camera.far;
+        pt.points.material.uniforms.uResolution.value.set(
+          window.innerWidth * softParticles.ratio,
+          window.innerHeight * softParticles.ratio,
+        );
+      }
+
+      function initParticleSystem(type, tex) {
+        const pt = particles[type];
+        pt.material = new THREE.ShaderMaterial({
+          uniforms: {
+            diffuseTexture: { value: tex },
+            pointMultiplier: { value: pm },
+            uCameraNear: { value: 0 },
+            uCameraFar: { value: 0 },
+            uResolution: {
+              value: new THREE.Vector2(window.innerWidth, window.innerHeight),
+            },
+            uDepthTexture: { value: null },
+            uDepthFade: { value: softParticles.uDepthFade },
+            uEnableFade: { value: type === "fire" ? 0.01 : 1 },
+            uSpriteGrid: { value: new THREE.Vector2(4, 4) },
+          },
+          vertexShader: VERTEX_SHADER,
+          fragmentShader: FRAGMENT_SHADER,
+          blending: THREE.AdditiveBlending,
+          blendEquation: THREE.AddEquation,
+          blendSrc: THREE.SrcAlphaFactor,
+          blendDst: THREE.OneFactor,
+          depthTest: true,
+          depthWrite: false,
+          transparent: true,
+          vertexColors: true,
+          side: THREE.DoubleSide,
+        });
+        pt.geometry = new THREE.BufferGeometry();
+        const maxPts = type === "fire" ? maxFire : maxSmoke;
+        pt.geometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts * 3), 3),
+        );
+        pt.geometry.setAttribute(
+          "particlePosition",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts * 3), 3),
+        );
+        pt.geometry.setAttribute(
+          "size",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts), 1),
+        );
+        pt.geometry.setAttribute(
+          "colour",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts * 4), 4),
+        );
+        pt.geometry.setAttribute(
+          "angle",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts), 1),
+        );
+        pt.geometry.setAttribute(
+          "blend",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts), 1),
+        );
+        pt.geometry.setAttribute(
+          "uv",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts * 3), 3),
+        );
+        pt.geometry.setAttribute(
+          "normal",
+          new THREE.BufferAttribute(new Float32Array(6 * maxPts * 3), 3),
+        );
+        const pos = pt.geometry.attributes.position.array;
+        const quad = [
+          -1, -1, 0, 1, -1, 0, 1, 1, 0, 1, 1, 0, -1, 1, 0, -1, -1, 0,
+        ];
+        for (let i = 0; i < maxPts * 6; i++)
+          for (let k = 0; k < 3; k++) pos[i * 3 + k] = quad[(i % 6) * 3 + k];
+        pt.geometry.attributes.position.needsUpdate = true;
+        pt.points = new THREE.Mesh(pt.geometry, pt.material);
+        pt.points.frustumCulled = false;
+        scene.add(pt.points);
+      }
+
+      function splineSwitcher(e, t, i, s) {
+        e.alpha = splines[i]["alphaSpline" + (s || "")].Get(t);
+        e.currentSize = e.size * splines[i]["sizeSpline" + (s || "")].Get(t);
+        e.colour.copy(splines[i]["colourSpline" + (s || "")].Get(t));
+      }
+
+      let centerX = 0,
+        centerY = 0,
+        centerZ = 0;
+      // 원본: 노즐 근처 매우 좁게 생성, [0,-5,0] 속도 → 아래로 흐르며 감쇠 → 물방울
+      function addParticles() {
+        if (particles.fire.particles.length >= maxFire) return;
+        const tight = () => 0.25 * (Math.random() - 0.5); // 원본 0.5*rand 수준
+        for (let q = 0; q < 2; q++)
+          particles.fire.particles.push(
+            sharedParticuleGenerator(
+              [centerX + tight(), centerY + tight(), centerZ + tight()],
+              6 * SIZE_SCALE * (0.5 * Math.random() + 0.5),
+              3 * (0.75 * Math.random() + 0.25),
+              2 * Math.PI * Math.random(),
+              [0, -5, 0],
+              0.25,
+              "",
+              1,
+            ),
+          );
+        for (let q = 0; q < 2; q++)
+          particles.fire.particles.push(
+            sharedParticuleGenerator(
+              [centerX + tight(), centerY + tight() - 5, centerZ + tight()],
+              4 * SIZE_SCALE * (0.5 * Math.random() + 0.5),
+              3 * (0.75 * Math.random() + 0.25),
+              2 * Math.PI * Math.random(),
+              [0, -5, 0],
+              1,
+              "S",
+              1,
+            ),
+          );
+        for (let q = 0; q < 2; q++)
+          particles.fire.particles.push(
+            sharedParticuleGenerator(
+              [
+                centerX + 3 * (2 * Math.random() - 1),
+                centerY - 12 + 4 * (2 * Math.random() - 1),
+                centerZ + 3 * (2 * Math.random() - 1),
+              ],
+              0.5 * SIZE_SCALE * (0.5 * Math.random() + 0.5),
+              2 * (0.75 * Math.random() + 0.25),
+              2 * Math.PI * Math.random(),
+              [2 * (2 * Math.random() - 1), -5, 2 * (2 * Math.random() - 1)],
+              1,
+              "X",
+              0.25,
+            ),
+          );
+      }
+      function addParticlesSmokeLaunch() {
+        if (particles.smoke.particles.length >= maxSmoke) return;
+        const r = () => 0.2 * (Math.random() - 0.5);
+        for (let q = 0; q < 4; q++)
+          particles.smoke.particles.push(
+            sharedParticuleGenerator(
+              [centerX + r(), centerY + r(), centerZ + r()],
+              2 * SIZE_SCALE * (0.5 * Math.random() + 0.5),
+              4 * (0.75 * Math.random() + 0.25),
+              2 * Math.PI * Math.random(),
+              [3.5 * (2 * Math.random() - 1), 0, 3.5 * (2 * Math.random() - 1)],
+              1,
+              "S",
+              1,
+            ),
+          );
+      }
+
+      function updateParticles(dt) {
+        ["fire", "smoke"].forEach((type) => {
+          particles[type].particles.forEach((p) => {
+            p.life -= dt;
+          });
+          particles[type].particles = particles[type].particles.filter(
+            (p) => p.life > 0,
+          );
+          particles[type].particles.forEach((p) => {
+            const t = 1 - p.life / p.maxLife;
+            p.rotation += 0.5 * dt;
+            p.position.add(p.velocity.clone().multiplyScalar(dt));
+            splineSwitcher(p, t, type, p.splineName);
+            const u = p.velocity.clone().multiplyScalar(0.1 * dt);
+            p.velocity.x -=
+              Math.sign(p.velocity.x) *
+              Math.min(Math.abs(u.x), Math.abs(p.velocity.x));
+            p.velocity.y -=
+              Math.sign(p.velocity.y) *
+              Math.min(Math.abs(u.y), Math.abs(p.velocity.y));
+            p.velocity.z -=
+              Math.sign(p.velocity.z) *
+              Math.min(Math.abs(u.z), Math.abs(p.velocity.z));
+          });
+          particles[type].particles.sort(
+            (a, b) =>
+              camera.position.distanceTo(b.position) -
+              camera.position.distanceTo(a.position),
+          );
+        });
+      }
+
+      function updateGeometry(type) {
+        const pt = particles[type],
+          list = pt.particles;
+        const i = [],
+          s = [],
+          o = [],
+          n = [],
+          a = [],
+          r = [],
+          l = [],
+          c = [];
+        list.forEach((d) => {
+          i.push(...d.worldPosition);
+          for (let h = 0; h < 6; h++) {
+            s.push(d.position.x, d.position.y, d.position.z);
+            o.push(d.currentSize);
+            n.push(d.colour.r, d.colour.g, d.colour.b, d.alpha);
+            a.push(d.rotation);
+            r.push(d.blend);
+            l.push(-1, -1, 0, 1, -1, 0, 1, 1, 0, 1, 1, 0, -1, 1, 0, -1, -1, 0);
+            c.push(-1, -1, 0, 1, -1, 0, 1, 1, 0, 1, 1, 0, -1, 1, 0, -1, -1, 0);
+          }
+        });
+        pt.geometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(new Float32Array(i), 3),
+        );
+        pt.geometry.setAttribute(
+          "particlePosition",
+          new THREE.BufferAttribute(new Float32Array(s), 3),
+        );
+        pt.geometry.setAttribute(
+          "size",
+          new THREE.BufferAttribute(new Float32Array(o), 1),
+        );
+        pt.geometry.setAttribute(
+          "colour",
+          new THREE.BufferAttribute(new Float32Array(n), 4),
+        );
+        pt.geometry.setAttribute(
+          "angle",
+          new THREE.BufferAttribute(new Float32Array(a), 1),
+        );
+        pt.geometry.setAttribute(
+          "blend",
+          new THREE.BufferAttribute(new Float32Array(r), 1),
+        );
+        pt.geometry.setAttribute(
+          "uv",
+          new THREE.BufferAttribute(new Float32Array(l), 3),
+        );
+        pt.geometry.setAttribute(
+          "normal",
+          new THREE.BufferAttribute(new Float32Array(c), 3),
+        );
+        pt.geometry.setDrawRange(0, list.length * 6);
+        [
+          "position",
+          "particlePosition",
+          "size",
+          "colour",
+          "angle",
+          "blend",
+          "uv",
+          "normal",
+        ].forEach((k) => {
+          pt.geometry.attributes[k].needsUpdate = true;
+        });
+      }
+
+      let lastAdd = 0,
+        lastStep = 0,
+        thenSoft = -1e6; // 첫 프레임에서 반드시 depth 캡처 실행
+      function captureDepthAndUpdateUniforms() {
+        togglePoints(false);
+        renderer.setRenderTarget(softParticles.renderTarget);
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(null);
+        togglePoints(true);
+        updatePointsUniforms("fire");
+        updatePointsUniforms("smoke");
+      }
+      function reducedFPSMethods(time) {
+        const fps = 30,
+          inv = 1 / fps,
+          delta = time - thenSoft;
+        if (delta > inv) {
+          captureDepthAndUpdateUniforms();
+          thenSoft = time - (delta % inv);
+        }
+      }
+
+      function animate(time) {
+        requestAnimationFrame(animate);
+        const dt = Math.min(0.05, (time - lastStep) / 1000) || 0.016;
+        lastStep = time;
+        if (time - lastAdd > 50) {
+          lastAdd = time;
+          addParticles();
+          addParticlesSmokeLaunch();
+        }
+        centerY += 4 * dt;
+        if (centerY > 30) centerY = -5;
+        const nozzleMesh = scene.getObjectByName("nozzle");
+        if (nozzleMesh) nozzleMesh.position.y = centerY;
+        updateParticles(0.1);
+        updateGeometry("fire");
+        updateGeometry("smoke");
+        reducedFPSMethods(time);
+        effectComposer.composer.render();
+      }
+
+      function init() {
+        setSoftParticlesRenderTarget();
+        effectComposer.renderTarget = new THREE.WebGLRenderTarget(
+          window.innerWidth,
+          window.innerHeight,
+          {
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            format: THREE.RGBAFormat,
+            colorSpace: THREE.SRGBColorSpace,
+          },
+        );
+        effectComposer.composer = new EffectComposer(
+          renderer,
+          effectComposer.renderTarget,
+        );
+        effectComposer.composer.setPixelRatio(pixelRatio);
+        effectComposer.composer.setSize(window.innerWidth, window.innerHeight);
+        effectComposer.composer.addPass(new RenderPass(scene, camera));
+        const bloom = new UnrealBloomPass(
+          new THREE.Vector2(window.innerWidth, window.innerHeight),
+          1.7,
+          1.25,
+          0.6,
+        );
+        bloom.renderToScreen = true;
+        effectComposer.composer.addPass(bloom);
+        captureDepthAndUpdateUniforms(); // 첫 렌더 전에 depth 텍스처 준비
+      }
+
+      function loadTex() {
+        const base =
+          (window.location.pathname.replace(/\/[^/]*$/, "") || ".") + "/";
+        texLoader.load(
+          base + "fire.png",
+          (t) => {
+            initParticleSystem("fire", t);
+            start();
+          },
+          () => {
+            initParticleSystem("fire", createFallbackTex());
+            start();
+          },
+        );
+        texLoader.load(
+          base + "smoke.png",
+          (t) => {
+            initParticleSystem("smoke", t);
+            start();
+          },
+          () => {
+            initParticleSystem("smoke", createFallbackTex());
+            start();
+          },
+        );
+      }
+      let r = 0;
+      function start() {
+        r++;
+        if (r >= 2) {
+          init();
+          requestAnimationFrame(animate);
+        }
+      }
+      loadTex();
+
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        softParticles.renderTarget.setSize(
+          Math.floor(window.innerWidth * softParticles.ratio),
+          Math.floor(window.innerHeight * softParticles.ratio),
+        );
+        effectComposer.composer?.setSize(window.innerWidth, window.innerHeight);
+        effectComposer.composer?.setPixelRatio(pixelRatio);
+        const pm2 =
+          (window.innerHeight / (2 * Math.tan((30 * Math.PI) / 180))) *
+          pixelRatio;
+        particles.fire.material?.uniforms.pointMultiplier.setValue(pm2);
+        particles.smoke.material?.uniforms.pointMultiplier.setValue(pm2);
+        particles.fire.material?.uniforms.uResolution?.value.set(
+          window.innerWidth * softParticles.ratio,
+          window.innerHeight * softParticles.ratio,
+        );
+        particles.smoke.material?.uniforms.uResolution?.value.set(
+          window.innerWidth * softParticles.ratio,
+          window.innerHeight * softParticles.ratio,
+        );
+      });
+    </script>
+  </body>
+</html>
